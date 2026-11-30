@@ -1,0 +1,155 @@
+"""
+gen_frames_lab8.py — generate test Ethernet frames for tb_lab8.v
+
+Run from the sim/ directory:
+    python gen_frames_lab8.py
+
+Outputs (in the same directory):
+    frames_lab8.hex        all test frames concatenated, one byte per line (hex)
+    frame_len_lab8.hex     frame lengths, one per line (hex)
+    expected_lab8.vh       Verilog `include` constants used by tb_lab8.v
+
+Frame format (UDP payload with 4-byte Lab 8 header):
+    Byte 0 : seq[15:8]       16-bit sequence number, MSB first
+    Byte 1 : seq[7:0]
+    Byte 2 : data_len[15:8]  number of data bytes in this packet, MSB first
+    Byte 3 : data_len[7:0]
+    Bytes 4+: data bytes
+
+Test scenarios (in order inside frames_lab8.hex):
+    Group 0 (Test 1): multi-packet transfer — 2 good packets (seq=0, seq=1)
+    Group 1 (Test 2): CRC error            — 1 packet with flipped bit
+    Group 2 (Test 3): missing packet       — seq=0 OK, seq=2 (skip seq=1)
+    Group 3 (Test 4): unarmed packet       — 1 good packet, no LOAD armed
+"""
+
+import os
+import struct
+import sys
+import zlib
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+from eth_frames import udp_frame  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+MY_MAC    = "02:00:00:00:09:18"
+DST_MAC   = "ff:ff:ff:ff:ff:ff"   # broadcast (matches udp_rx with broadcast or unicast)
+DST_IP    = "192.168.10.255"       # broadcast IP
+
+
+def lab8_payload(seq: int, data: bytes) -> bytes:
+    """Build a UDP payload with the Lab 8 4-byte header."""
+    header = struct.pack(">HH", seq, len(data))
+    return header + data
+
+
+def lab8_frame(seq: int, data: bytes, **udp_kwargs) -> bytes:
+    """Build a complete Ethernet frame containing the Lab 8 UDP payload."""
+    return udp_frame(lab8_payload(seq, data), **udp_kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Test data
+# ---------------------------------------------------------------------------
+DATA_T1_PKT0 = bytes([0xAA] * 100)   # Test 1, packet 0: 100 bytes of 0xAA
+DATA_T1_PKT1 = bytes([0xBB] * 50)    # Test 1, packet 1:  50 bytes of 0xBB
+# Total transfer: 150 bytes into weights buffer at addr 0
+
+DATA_T2      = bytes([0xCC] * 100)   # Test 2: good payload but CRC flipped
+
+DATA_T3_PKT0 = bytes([0xDD] * 100)   # Test 3: packet seq=0 (good)
+DATA_T3_PKT2 = bytes([0xEE] * 100)   # Test 3: packet seq=2 (seq=1 missing)
+
+DATA_T4      = bytes([0xFF] * 50)    # Test 4: unarmed packet
+
+# ---------------------------------------------------------------------------
+# Build frames
+# ---------------------------------------------------------------------------
+
+# Test 1: 2 good packets
+t1_pkt0 = lab8_frame(0, DATA_T1_PKT0)
+t1_pkt1 = lab8_frame(1, DATA_T1_PKT1)
+
+# Test 2: bad CRC — build frame then flip one bit in the payload area
+t2_good   = bytearray(lab8_frame(0, DATA_T2))
+t2_good[60] ^= 0x01                    # flip bit 0 of byte 60 → CRC mismatch
+t2_bad    = bytes(t2_good)
+
+# Test 3: missing packet — seq=0 arrives, then seq=2 (skip seq=1)
+t3_pkt0   = lab8_frame(0, DATA_T3_PKT0)
+t3_pkt2   = lab8_frame(2, DATA_T3_PKT2)   # sequence 1 is never sent
+
+# Test 4: unarmed — a valid packet with no LOAD pending
+t4_pkt    = lab8_frame(0, DATA_T4)
+
+# ---------------------------------------------------------------------------
+# All frames in order, with labels for the testbench comments
+# ---------------------------------------------------------------------------
+all_frames = [
+    # (label, frame_bytes, group, expected_outcome)
+    ("T1 pkt0  seq=0 100B 0xAA", t1_pkt0, 1, "good"),
+    ("T1 pkt1  seq=1  50B 0xBB", t1_pkt1, 1, "good"),
+    ("T2 badCRC seq=0 100B",     t2_bad,  2, "bad"),
+    ("T3 pkt0  seq=0 100B 0xDD", t3_pkt0, 3, "good"),
+    ("T3 pkt2  seq=2 100B 0xEE", t3_pkt2, 3, "good_seq_err"),
+    ("T4 unarmed seq=0 50B",     t4_pkt,  4, "good_unarmed"),
+]
+
+# ---------------------------------------------------------------------------
+# Write hex files
+# ---------------------------------------------------------------------------
+total_bytes = sum(len(f[1]) for f in all_frames)
+
+with open("frames_lab8.hex", "w") as fh, open("frame_len_lab8.hex", "w") as fl:
+    for label, frame, group, outcome in all_frames:
+        fl.write(f"{len(frame):04x}\n")
+        fh.write("".join(f"{b:02x}\n" for b in frame))
+        print(f"  Group {group}: {label:40s} {len(frame):5d} bytes  [{outcome}]")
+
+# ---------------------------------------------------------------------------
+# Write expected.vh
+# ---------------------------------------------------------------------------
+t1_start = 0
+t2_start = len(t1_pkt0) + len(t1_pkt1)
+t3_start = t2_start + len(t2_bad)
+t4_start = t3_start + len(t3_pkt0) + len(t3_pkt2)
+
+with open("expected_lab8.vh", "w") as f:
+    f.write("// Auto-generated by gen_frames_lab8.py — do not edit\n")
+    f.write(f"localparam N_FRAMES_LAB8   = {len(all_frames)};\n")
+    f.write(f"localparam TOTAL_BYTES_LAB8 = {total_bytes};\n")
+    f.write("\n")
+    f.write("// Test 1: multi-packet transfer\n")
+    f.write(f"localparam T1_FRAME_A_LEN = {len(t1_pkt0)};\n")
+    f.write(f"localparam T1_FRAME_B_LEN = {len(t1_pkt1)};\n")
+    f.write(f"localparam T1_DATA_LEN    = 150;   // 100+50 bytes total\n")
+    f.write(f"localparam T1_BYTE0_EXP   = 8'hAA;\n")
+    f.write(f"localparam T1_BYTE100_EXP = 8'hBB;\n")
+    f.write(f"localparam T1_BYTE149_EXP = 8'hBB;\n")
+    f.write("\n")
+    f.write("// Test 2: CRC error\n")
+    f.write(f"localparam T2_FRAME_LEN   = {len(t2_bad)};\n")
+    f.write("\n")
+    f.write("// Test 3: missing packet (seq=0 OK, seq=2 arrives → pkt_lost)\n")
+    f.write(f"localparam T3_FRAME0_LEN  = {len(t3_pkt0)};\n")
+    f.write(f"localparam T3_FRAME2_LEN  = {len(t3_pkt2)};\n")
+    f.write("\n")
+    f.write("// Test 4: unarmed packet\n")
+    f.write(f"localparam T4_FRAME_LEN   = {len(t4_pkt)};\n")
+    f.write("\n")
+    f.write("// Frame offsets inside frames_lab8.hex\n")
+    f.write(f"localparam OFFSET_T1 = {t1_start};\n")
+    f.write(f"localparam OFFSET_T2 = {t2_start};\n")
+    f.write(f"localparam OFFSET_T3 = {t3_start};\n")
+    f.write(f"localparam OFFSET_T4 = {t4_start};\n")
+
+print(f"\nWrote frames_lab8.hex ({total_bytes} total bytes)")
+print("Wrote frame_len_lab8.hex")
+print("Wrote expected_lab8.vh")
+print("\nFrame breakdown:")
+print(f"  Test 1 offset={t1_start:5d}  frames={len(t1_pkt0)}+{len(t1_pkt1)} bytes")
+print(f"  Test 2 offset={t2_start:5d}  frame={len(t2_bad)} bytes (bad CRC)")
+print(f"  Test 3 offset={t3_start:5d}  frames={len(t3_pkt0)}+{len(t3_pkt2)} bytes")
+print(f"  Test 4 offset={t4_start:5d}  frame={len(t4_pkt)} bytes (unarmed)")
